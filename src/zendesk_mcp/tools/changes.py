@@ -10,7 +10,7 @@ from typing import Annotated, Any, Literal
 from pydantic import Field
 
 from ..client import ZendeskClient, ZendeskError
-from ..journal import contains_redaction, is_clipped
+from ..journal import contains_redaction, is_clipped, redact
 from ..toolkit import Toolkit
 from .advanced import _confine
 
@@ -42,6 +42,15 @@ SNAPSHOT_SECTIONS: dict[str, tuple[str, str, bool, dict | None]] = {
     "routing_attributes": ("routing/attributes", "attributes", False, None),
     "queues": ("queues", "queues", False, None),
 }
+# Snapshot-only sections that need custom fetching (not used by document_config).
+EXTRA_SECTIONS = ("apps_installations", "account_features", "satisfaction_reasons", "help_center")
+ALL_SECTIONS = (*SNAPSHOT_SECTIONS, *EXTRA_SECTIONS)
+# Help Center objects captured per brand: (kind, path, list key). Segments and permission groups are
+# account-wide, so they're de-duplicated across brands.
+HC_LISTS = (("category", "help_center/categories", "categories"),
+            ("section", "help_center/sections", "sections"),
+            ("user_segment", "help_center/user_segments", "user_segments"),
+            ("permission_group", "guide/permission_groups", "permission_groups"))
 AGENT_KEYS = ("id", "name", "email", "role", "custom_role_id", "default_group_id", "suspended", "time_zone", "locale",
               "alias", "tags", "user_fields", "created_at", "updated_at")
 VOLATILE = {"updated_at", "url", "last_login_at", "usage_1h", "usage_24h", "usage_7d", "usage_30d"}
@@ -49,10 +58,57 @@ READ_ONLY = {"id", "url", "created_at", "updated_at", "raw_title", "raw_descript
              "raw_end_user_label", "raw_display_name", "raw_end_user_description"}
 
 
+async def _help_center(zd: ZendeskClient) -> tuple[list[dict], dict[str, str]]:
+    """Categories, sections, user segments and permission groups of every brand's Help Center, as one flat list
+    (each item tagged with its kind and, for categories/sections, its brand) so snapshot_diff can compare items."""
+    items: list[dict] = []
+    seen: set[tuple[str, Any]] = set()
+    errors: dict[str, str] = {}
+    for host, brand in (await zd.brand_hosts()).items():
+        if not brand.get("has_help_center"):
+            continue
+        for kind, path, key in HC_LISTS:
+            try:
+                found = await zd.paginate_on_brand(host, path, key)
+            except ZendeskError as exc:
+                errors[f"help_center:{brand.get('name') or host}:{kind}"] = str(exc)[:300]
+                continue
+            for it in found:
+                if (kind, it.get("id")) in seen:
+                    continue
+                seen.add((kind, it.get("id")))
+                tagged = {"kind": kind, **it}
+                if kind in ("category", "section"):
+                    tagged["brand_id"] = brand.get("id")
+                items.append(tagged)
+    return items, errors
+
+
+async def _extra_section(zd: ZendeskClient, name: str) -> tuple[Any, dict[str, str]]:
+    if name == "account_features":
+        return (await zd.get("account/features")).get("features", {}), {}
+    if name == "apps_installations":
+        # Zendesk doesn't return secure app settings; redact() also masks any secret-looking key that slips through.
+        return redact((await zd.get("apps/installations")).get("installations", [])), {}
+    if name == "satisfaction_reasons":
+        return (await zd.paginate("satisfaction_reasons", "satisfaction_reasons", limit=100000,
+                                  cursor=False))["satisfaction_reasons"], {}
+    if name == "help_center":
+        return await _help_center(zd)
+    raise ZendeskError(f"Unknown snapshot section {name!r}.")
+
+
 async def take_snapshot(zd: ZendeskClient, sections: list[str]) -> dict[str, Any]:
     data: dict[str, Any] = {}
     unavailable: dict[str, str] = {}
     for name in sections:
+        if name in EXTRA_SECTIONS:
+            try:
+                data[name], errors = await _extra_section(zd, name)
+                unavailable.update(errors)
+            except ZendeskError as exc:
+                unavailable[name] = str(exc)[:300]
+            continue
         path, key, cursor, params = SNAPSHOT_SECTIONS[name]
         try:
             if name == "account_settings":
@@ -241,14 +297,16 @@ def register(tk: Toolkit) -> None:
 
     @tk.tool("read", title="Snapshot configuration", read_only_hint=False)
     async def config_snapshot(
-        sections: Annotated[list[Literal[tuple(SNAPSHOT_SECTIONS)]] | None,  # type: ignore[valid-type]
+        sections: Annotated[list[Literal[ALL_SECTIONS]] | None,  # type: ignore[valid-type]
                             Field(description="Sections to export (default all).")] = None,
         label: Annotated[str | None, Field(description="Short label added to the file name, e.g. 'pre-rollout'.")] = None,
     ) -> str:
-        """Export the account's configuration — settings, groups, roles, agents, fields, forms, statuses,
-        schedules, SLAs, trigger categories, triggers, automations, views, macros, webhooks, routing — to a JSON
-        file under ZENDESK_FILE_ROOT/snapshots. Take one before any rollout; compare later with snapshot_diff."""
-        chosen = sections or list(SNAPSHOT_SECTIONS)
+        """Export the account's configuration — settings, feature flags, groups, roles, agents, fields, forms,
+        statuses, schedules, SLAs, trigger categories, triggers, automations, views, macros, webhooks, routing,
+        installed apps, satisfaction reasons and every brand's Help Center structure (categories, sections, user
+        segments, permission groups) — to a JSON file under ZENDESK_FILE_ROOT/snapshots. Take one before any
+        rollout; compare later with snapshot_diff."""
+        chosen = sections or list(ALL_SECTIONS)
         snap = await take_snapshot(zd, chosen)
         folder = snapshot_dir()
         folder.mkdir(parents=True, exist_ok=True)

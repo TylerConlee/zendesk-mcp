@@ -7,7 +7,7 @@ A self-hosted [Model Context Protocol](https://modelcontextprotocol.io) server t
 - **Deck-ready reporting**: one call (`support_report`) returns a scorecard vs last period and vs your targets, trends, contact drivers, customer quotes, SLA, a staffing heatmap, biggest issues, backlog and Help Center gaps — redacted and team-level by default for company-wide audiences.
 - **Support metrics built in**: KPIs from Zendesk's own ticket metrics, plus the time between *every* customer message and agent reply (not just the first), in calendar or business hours from your Zendesk schedules.
 - **Built for LLMs**: responses are slimmed (null fields, duplicate `fields` arrays and empty custom fields removed), user/group/org IDs are resolved to names, large results are trimmed by whole items so JSON stays valid, and API errors come back with Zendesk's validation details.
-- **Safe to run**: three access modes enforced at the HTTP layer, MCP tool annotations (read-only / destructive hints) so clients can ask before risky calls, credentials never sent to other hosts, file access confined to one directory.
+- **Safe to run**: three access modes enforced at the HTTP layer, MCP tool annotations (read-only / destructive hints) so clients can ask before risky calls, credentials never sent to other hosts (except read-only Help Center reads on this account's own brand hosts, `<subdomain>.zendesk.com` as listed by its brands API), file access confined to one directory.
 - **Two transports**: stdio for Claude Desktop / Claude Code, streamable HTTP with bearer auth for a home server, Docker, or an aggregator like MetaMCP.
 - Automatic retries on rate limits (`Retry-After`) and transient errors; cursor and offset pagination handled for you.
 
@@ -148,7 +148,7 @@ Everything an admin does in Admin Center can be done through Claude, with guardr
 
 ### Rolling out a configuration (e.g. an architecture plan)
 
-1. **Snapshot** — `config_snapshot(label="pre-rollout")` saves the entire configuration to `ZENDESK_FILE_ROOT/snapshots/`.
+1. **Snapshot** — `config_snapshot(label="pre-rollout")` saves the entire configuration to `ZENDESK_FILE_ROOT/snapshots/`: settings, feature flags, groups, roles, agents, fields, forms, statuses, schedules (with holidays), SLAs, trigger categories, triggers, automations, views, macros, dynamic content, webhooks, targets, routing, installed apps (secrets redacted), satisfaction reasons, and every brand's Help Center structure (categories, sections, user segments, permission groups).
 2. **Describe the target** — a *blueprint* lists the configuration you want, by name. `blueprint_export` writes the current configuration in the same format, so you can see the starting point or edit it. References between objects use names, so new objects can refer to each other before they exist:
 
    ```yaml

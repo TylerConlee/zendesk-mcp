@@ -214,3 +214,96 @@ async def test_toolsets(sconnect):
         names = {t.name for t in (await cl.list_tools()).tools}
     assert "get_ticket" in names and "support_report" in names and "list_changes" in names
     assert "blueprint_apply" not in names
+
+
+# ----------------------------------------------------------------------------- snapshot: extra sections
+def _hc_fake(zs):
+    """Two brands with a Help Center (on their own hosts) and one without."""
+    zs.add("brands", {"name": "Acme", "subdomain": "acme", "has_help_center": True})
+    partners = zs.add("brands", {"name": "Partners", "subdomain": "acme-partners", "has_help_center": True})
+    zs.add("brands", {"name": "No HC", "subdomain": "acme-nohc", "has_help_center": False})
+    cats = {"acme.zendesk.com": [{"id": 11, "name": "General"}],
+            "acme-partners.zendesk.com": [{"id": 21, "name": "Payments"}, {"id": 22, "name": "Your Account"}]}
+
+    def categories(req):
+        host = req.url.host
+        items = cats[host]
+        if host == "acme-partners.zendesk.com" and "page[after]" not in str(req.url):  # two pages on this brand
+            return {"categories": items[:1], "meta": {"has_more": True},
+                    "links": {"next": f"https://{host}/api/v2/help_center/categories?page[size]=100&page[after]=x"}}
+        if host == "acme-partners.zendesk.com":
+            items = items[1:]
+        return {"categories": items, "meta": {"has_more": False}, "links": {}}
+
+    def sections(req):
+        sid = 12 if req.url.host == "acme.zendesk.com" else 23
+        return {"sections": [{"id": sid, "name": f"Section {sid}"}], "meta": {"has_more": False}}
+
+    shared = {"user_segments": [{"id": 31, "name": "Signed-in users"}], "meta": {"has_more": False}}
+    zs.on("GET", "/api/v2/help_center/categories", categories)
+    zs.on("GET", "/api/v2/help_center/sections", sections)
+    zs.on("GET", "/api/v2/help_center/user_segments", shared)
+    zs.on("GET", "/api/v2/guide/permission_groups", {"permission_groups": [{"id": 41, "name": "Admins"}],
+                                                     "meta": {"has_more": False}})
+    zs.on("GET", "/api/v2/apps/installations", {"installations": [
+        {"id": 51, "settings": {"title": "JIRA", "api_token": "s3cret", "has_jira_shared_secret": True}}]})
+    zs.on("GET", "/api/v2/account/features", {"features": {"ticket_forms": {"enabled": True}}})
+    zs.on("GET", "/api/v2/satisfaction_reasons", {"satisfaction_reasons": [{"id": 61, "value": "Slow"}]})
+    return cats, partners
+
+
+async def test_snapshot_extra_sections(sconnect, zs, tmp_path):
+    cats, partners = _hc_fake(zs)
+    extras = ["apps_installations", "account_features", "satisfaction_reasons", "help_center"]
+    async with sconnect() as cl:
+        snap = data(await cl.call_tool("config_snapshot", {"sections": extras, "label": "extras"}))
+        assert snap["unavailable"] == {}
+        assert snap["counts"] == {"apps_installations": 1, "account_features": 1, "satisfaction_reasons": 1,
+                                  "help_center": 7}  # 3 categories, 2 sections, 1 segment, 1 permission group
+        saved = json.loads((tmp_path / "snapshots" / snap["name"]).read_text())["data"]
+        hc_hosts = {c.url.host for c in zs.calls if "/help_center/" in c.url.path or "/guide/" in c.url.path}
+        assert hc_hosts == {"acme.zendesk.com", "acme-partners.zendesk.com"}  # the brand without a HC is skipped
+        by_id = {i["id"]: i for i in saved["help_center"]}
+        assert by_id[22]["kind"] == "category" and by_id[22]["brand_id"] == partners["id"]  # second page followed
+        assert [i["kind"] for i in saved["help_center"]].count("user_segment") == 1  # de-duplicated across brands
+        app = saved["apps_installations"][0]["settings"]
+        assert app["api_token"] == "[redacted]" and app["has_jira_shared_secret"] is True
+        cats["acme-partners.zendesk.com"][1]["name"] = "Account"
+        d = data(await cl.call_tool("snapshot_diff", {"before": snap["name"]}))
+    assert d["summary"] == {"help_center": {"added": 0, "removed": 0, "changed": 1}}
+    assert d["sections"]["help_center"]["changed"][0]["values"]["name"] == {"from": "Your Account", "to": "Account"}
+
+
+async def test_snapshot_default_includes_extras(sconnect, zs):
+    _hc_fake(zs)
+    async with sconnect() as cl:
+        snap = data(await cl.call_tool("config_snapshot", {}))
+    for name in ("apps_installations", "account_features", "satisfaction_reasons", "help_center", "triggers"):
+        assert name in snap["counts"]
+
+
+async def test_brand_host_guard():
+    from zendesk_mcp.client import ZendeskClient, ZendeskError
+    seen = []
+
+    def handle(req):
+        seen.append(str(req.url))
+        if req.url.path == "/api/v2/brands":
+            return httpx.Response(200, json={"brands": [{"id": 1, "subdomain": "acme"},
+                                                        {"id": 2, "subdomain": "acme-partners"},
+                                                        {"id": 3, "subdomain": "gone", "is_deleted": True}],
+                                             "meta": {"has_more": False}})
+        return httpx.Response(200, json={"categories": [], "meta": {"has_more": True},
+                                         "links": {"next": "https://evil.example.com/api/v2/help_center/categories"}})
+
+    zd = ZendeskClient(make_settings(), transport=httpx.MockTransport(handle))
+    try:
+        for host in ("evil.example.com", "other.zendesk.com", "gone.zendesk.com"):
+            with pytest.raises(ZendeskError, match="isn't a brand"):
+                await zd.get_on_brand(host, "help_center/categories")
+        with pytest.raises(ZendeskError, match="next link"):  # a next link may not leave the brand host
+            await zd.paginate_on_brand("acme-partners.zendesk.com", "help_center/categories", "categories")
+        assert not any("evil.example.com" in u or "other.zendesk.com" in u for u in seen)
+        assert seen[-1].startswith("https://acme-partners.zendesk.com/api/v2/help_center/categories")
+    finally:
+        await zd.aclose()

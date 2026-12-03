@@ -37,6 +37,7 @@ class ZendeskClient:
         self._uses_client_creds = bool(settings.client_id and settings.client_secret)
         self._token_expires_at: float | None = None  # monotonic time; None = no expiry known
         self._token_lock = asyncio.Lock()
+        self._brand_hosts: dict[str, dict] | None = None
         headers = {"Accept": "application/json", "User-Agent": "zendesk-mcp/1.0"}
         if self._uses_client_creds:
             pass  # fetched on first request (see _ensure_token)
@@ -212,10 +213,14 @@ class ZendeskClient:
         content: bytes | None = None,
         headers: dict[str, str] | None = None,
         access_method: str | None = None,
+        host: str | None = None,
     ) -> tuple[Any, int]:
         method = method.upper()
         self._check_access(access_method or method)
         rel = self.normalize_path(path)
+        if host and host != self.settings.host:
+            # Only get_on_brand() passes a host, after checking it is one of this account's brands.
+            rel = f"https://{host}/api/v2/{rel}"
         params = {k: v for k, v in (params or {}).items() if v is not None}
 
         attempt = 0
@@ -285,6 +290,43 @@ class ZendeskClient:
 
     async def get(self, path: str, **params: Any) -> Any:
         return await self.request("GET", path, params=params)
+
+    # ------------------------------------------------------------ brand hosts (Help Center)
+    async def brand_hosts(self) -> dict[str, dict]:
+        """This account's brand hosts ('<subdomain>.zendesk.com' -> brand). Each brand's Help Center is served
+        from its own host, so reading it needs that host rather than the configured one."""
+        if self._brand_hosts is None:
+            brands = (await self.paginate("brands", "brands", limit=1000))["brands"]
+            self._brand_hosts = {f"{b['subdomain']}.zendesk.com".lower(): b for b in brands
+                                 if b.get("subdomain") and not b.get("is_deleted")}
+        return self._brand_hosts
+
+    async def _check_brand_host(self, host: str) -> str:
+        host = host.lower()
+        if host != self.settings.host and host not in await self.brand_hosts():
+            raise ZendeskError(f"Refusing to call host {host!r}; it isn't a brand of {self.settings.host!r}.")
+        return host
+
+    async def get_on_brand(self, host: str, path: str, **params: Any) -> Any:
+        """Read-only GET on one of this account's brand hosts. Credentials only go to hosts the account's own
+        brands API lists, and only for reads."""
+        host = await self._check_brand_host(host)
+        return await self._send("GET", path, params=params, host=host)
+
+    async def paginate_on_brand(self, host: str, path: str, key: str, limit: int = 100000) -> list[Any]:
+        """Every item of a list endpoint on a brand host (cursor pagination, next links kept on that host)."""
+        host = await self._check_brand_host(host)
+        items: list[Any] = []
+        data = await self._send("GET", path, params={"page[size]": 100}, host=host)
+        while True:
+            items.extend(data.get(key) or [])
+            nxt = _next_link(data)
+            if not nxt or len(items) >= limit:
+                return items[:limit]
+            parts = urlsplit(nxt)
+            if (parts.hostname or "").lower() != host:
+                raise ZendeskError(f"Refusing to follow a next link to {parts.hostname!r}.")
+            data = await self._send("GET", parts.path + (f"?{parts.query}" if parts.query else ""), host=host)
 
     async def paginate(
         self,

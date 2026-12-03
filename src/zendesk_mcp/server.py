@@ -59,7 +59,7 @@ def build_server(settings: Settings, transport: httpx.AsyncBaseTransport | None 
     mcp = MCPServer(
         name="zendesk",
         title="Zendesk",
-        version="1.0.0",
+        version="1.1.0",
         instructions=INSTRUCTIONS + f"\nInstance: {settings.host}. Access mode: {settings.access_mode}.",
     )
     zd = ZendeskClient(settings, transport=transport)
