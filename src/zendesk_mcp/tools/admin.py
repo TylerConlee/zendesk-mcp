@@ -406,11 +406,12 @@ def register(tk: Toolkit) -> None:
     async def reorder(
         kind: Literal["triggers", "automations", "views", "macros", "ticket_forms", "sla_policies"],
         order: Annotated[list[int | str], Field(min_length=1, description="IDs or exact titles/names in the desired "
-                                                "order. A subset keeps everything else where it is: the listed items "
-                                                "swap among the positions they already hold.")],
+                                                "order. A subset keeps everything else in place: the listed items "
+                                                "swap among the slots they already hold.")],
     ) -> str:
         """Change the order of triggers, automations, views, macros, ticket forms or SLA policies (order matters:
-        triggers fire top to bottom, SLA policies match top to bottom). Previous positions are journaled."""
+        triggers fire top to bottom, SLA policies match top to bottom). Positions are then renumbered consecutively
+        (triggers within their category), so they are always unique. Previous positions are journaled."""
         return tk.out(await reorder_items(zd, kind, order))
 
     @tk.tool("read", title="Find references")
@@ -518,7 +519,8 @@ REORDERABLE = ("triggers", "automations", "views", "macros", "ticket_forms", "sl
 
 
 async def reorder_items(zd: ZendeskClient, kind: str, order: list[int | str], note: str | None = None) -> dict[str, Any]:
-    """Re-deal the positions the listed items already hold, in the requested order (a full list = full reorder)."""
+    """Put the listed items in the requested order within the slots they hold (a full list = full reorder), then
+    renumber every item consecutively from the lowest position in use, so no two share a position."""
     path, key, cursor = {"triggers": ("triggers", "triggers", True), "automations": ("automations", "automations", True),
                          "views": ("views", "views", True), "macros": ("macros", "macros", False),
                          "ticket_forms": ("ticket_forms", "ticket_forms", False),
@@ -545,9 +547,21 @@ async def reorder_items(zd: ZendeskClient, kind: str, order: list[int | str], no
                                    note=note)
         changes = [ch]
     else:
-        # Same position values, re-dealt among the chosen items in the requested order.
-        chosen_positions = sorted(old_pos[i] if old_pos[i] is not None else n for n, i in enumerate(slots) if i in chosen)
-        updates = [{"id": i, "position": p} for i, p in zip(ids, chosen_positions)]
+        # Renumber everything consecutively in the new order so positions are always unique and gap-free. Re-dealing the old
+        # values breaks when they hold duplicates (Zendesk then sorts the ties its own way). Triggers are numbered
+        # within their category, which is the order they run in.
+        group = {i["id"]: i.get("category_id") if kind == "triggers" else None for i in items}
+        start: dict[Any, int] = {}
+        for i in items:  # number from the lowest position already used (0- or 1-based, as the account has it)
+            if i.get("position") is not None:
+                start[group[i["id"]]] = min(start.get(group[i["id"]], i["position"]), i["position"])
+        counters: dict[Any, int] = {}
+        target: dict[int, int] = {}
+        for i in new_full:
+            g = group[i]
+            target[i] = counters.get(g, start.get(g, 1))
+            counters[g] = target[i] + 1
+        updates = [{"id": i, "position": target[i]} for i in new_full if old_pos[i] != target[i]]
         changes = []
         for n in range(0, len(updates), 100):
             batch = updates[n:n + 100]
