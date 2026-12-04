@@ -121,10 +121,29 @@ async def test_reorder_subset_and_revert(sconnect, zs):
     async with sconnect() as cl:
         out = data(await cl.call_tool("reorder", {"kind": "triggers", "order": ["D", "B"]}))
         pos = {t["title"]: t["position"] for t in zs.store["triggers"].values()}
-        assert pos == {"A": 0, "D": 10, "C": 20, "B": 30}  # D and B swap the slots they held
+        assert pos == {"A": 0, "D": 1, "C": 2, "B": 3}  # D and B swap slots; all renumbered from the lowest (0)
         rv = data(await cl.call_tool("revert_change", {"change_id": out["change_ids"][0]}))
         assert rv["summary"] == {"reverted": 1}
     assert {t["title"]: t["position"] for t in zs.store["triggers"].values()} == {"A": 0, "B": 10, "C": 20, "D": 30}
+
+
+async def test_reorder_resolves_duplicate_positions(sconnect, zs):
+    # Views sharing positions (e.g. a personal view and a shared one both at 1) must still come out in order.
+    for title, p in [("All", 1), ("ENT", 1), ("DS", 2), ("Old", 2), ("GH", 30)]:
+        zs.add("views", {"title": title, "position": p})
+    async with sconnect() as cl:
+        await cl.call_tool("reorder", {"kind": "views", "order": ["ENT", "DS", "GH", "Old", "All"]})
+    pos = {v["title"]: v["position"] for v in zs.store["views"].values()}
+    assert pos == {"ENT": 1, "DS": 2, "GH": 3, "Old": 4, "All": 5}
+
+
+async def test_reorder_numbers_triggers_within_category(sconnect, zs):
+    for title, cat, p in [("A1", "a", 5), ("A2", "a", 5), ("B1", "b", 1), ("B2", "b", 9)]:
+        zs.add("triggers", {"title": title, "category_id": cat, "position": p})
+    async with sconnect() as cl:
+        await cl.call_tool("reorder", {"kind": "triggers", "order": ["A2", "A1"]})
+    pos = {t["title"]: t["position"] for t in zs.store["triggers"].values()}
+    assert pos["A2"] < pos["A1"] and {pos["A2"], pos["A1"]} == {5, 6} and {pos["B1"], pos["B2"]} == {1, 2}
 
 
 async def test_rule_definitions_and_preview(sconnect, zs):
